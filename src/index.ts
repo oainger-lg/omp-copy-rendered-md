@@ -1,43 +1,56 @@
 // Slash command `/copy-rendered-md [N]`: copy a user or assistant message to
 // the Windows clipboard as rich HTML (for Microsoft Teams) with the original
-// Markdown as the plain-text fallback. With no argument in the TUI, show an
-// interactive picker of text-bearing messages. WSL2 and native Windows are
+// Markdown as the plain-text fallback. With no argument in the TUI, mount a
+// vendored copy of omp's built-in full-screen `/copy` picker and copy the
+// picked message or block as rendered HTML. WSL2 and native Windows are
 // supported through Windows PowerShell; omp's extension API only offers
 // plain-text clipboard writes, and native Linux/macOS rich clipboard tools are
 // not reliable here.
 
-import { existsSync, readFileSync } from "node:fs";
 import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent";
+import { jsx, type JSXNode } from "@oh-my-pi/pi-tui";
+import { isWSL, resolvePowerShell } from "./platform";
+import { CopySelector } from "./vendor/copy-selector";
+import type { PickerKeybindings } from "./vendor/keys";
+import { openTarget } from "./vendor/open-target";
+import { isTranscriptEntry, transcriptEntryMessage } from "./vendor/transcript";
+import type { CopyPickSource } from "./vendor/types";
+
+export { resolvePowerShell } from "./platform";
+export type { CopyBlock, CopyPickSource } from "./vendor/types";
 
 type NotifyLevel = "info" | "warning" | "error";
 export type CopyRenderedMdMode = "tui" | "rpc" | "json" | "print";
 
-export interface CopyRenderedMdPickerOption {
-	label: string;
-	description?: string;
+export interface CopyRenderedMdCustomUi {
+	size(): { readonly columns: number; readonly rows: number };
 }
 
-export interface CopyRenderedMdDialogOptions {
-	initialIndex?: number;
-	helpText?: string;
-	outline?: boolean;
+export interface CopyRenderedMdCustomOptions {
+	overlay?: boolean;
+	fullscreen?: boolean;
+	mouse?: "off" | "click" | "drag" | "any";
 }
+
+export type CopyRenderedMdCustomFactory<T> = (
+	ui: CopyRenderedMdCustomUi,
+	theme: unknown,
+	keybindings: unknown,
+	done: (result: T) => void,
+) => JSXNode;
 
 export interface CopyRenderedMdContext {
 	mode: CopyRenderedMdMode;
 	sessionManager: { getBranch(): readonly unknown[] };
 	ui: {
 		notify(message: string, level?: NotifyLevel): void;
-		select(
-			title: string,
-			options: (string | CopyRenderedMdPickerOption)[],
-			dialogOptions?: CopyRenderedMdDialogOptions,
-		): Promise<string | undefined>;
+		custom<T>(factory: CopyRenderedMdCustomFactory<T>, options?: CopyRenderedMdCustomOptions): Promise<T>;
 	};
 }
 
 export interface CopyRenderedMdDependencies {
 	writeClipboard?: (cfHtml: string, plainText: string) => Promise<void>;
+	openTarget?: (target: string) => void | Promise<void>;
 }
 
 export type SelectableMessageRole = "user" | "assistant";
@@ -52,14 +65,19 @@ export interface SelectedMessage extends SelectableMessage {
 	total: number;
 }
 
+export interface CopyRenderedMdPickResult {
+	content: string;
+	label: string;
+	source: CopyPickSource;
+}
+
 class CommandError extends Error {}
 
 const USAGE =
 	"Usage: /copy-rendered-md [N] where N is a positive integer (1 = latest message with text); omit N in TUI mode to pick interactively.";
 const NO_MESSAGES_MESSAGE = "No messages with text found in this session.";
-export const PICKER_TITLE = "Copy rendered Markdown — select a message";
-const PICKER_HELP_TEXT = "↑/↓ select · Enter copy · Esc cancel";
-const PICKER_PREVIEW_LENGTH = 80;
+export const PICKER_TITLE = "Copy rendered Markdown";
+export const PICKER_ACTION_LABEL = "copy HTML";
 const POWERSHELL_TIMEOUT_MS = 15_000;
 
 const CLIPBOARD_PS_SCRIPT = `$ErrorActionPreference = 'Stop'
@@ -155,23 +173,6 @@ export function selectMessage(
 	return selectMessageFromList(collectSelectableMessages(entries), ordinal);
 }
 
-export function previewMessageText(text: string, maxLength = PICKER_PREVIEW_LENGTH): string {
-	const collapsed = text.replace(/\s+/g, " ").trim();
-	const chars = Array.from(collapsed);
-	const limit = Math.max(1, maxLength);
-	if (chars.length <= limit) return collapsed;
-	return `${chars.slice(0, limit - 1).join("").trimEnd()}…`;
-}
-
-export function buildPickerOptions(messages: readonly SelectableMessage[]): CopyRenderedMdPickerOption[] {
-	const total = messages.length;
-	return messages.map((message, index) => {
-		const ordinal = total - index;
-		const roleLabel = message.role === "assistant" ? "Assistant" : "User";
-		return { label: `#${ordinal} ${roleLabel} · ${previewMessageText(message.text)}` };
-	});
-}
-
 export function renderMarkdownToHtml(markdown: string): string {
 	if (typeof Bun.markdown?.html !== "function") {
 		throw new CommandError("This omp runtime does not provide Bun.markdown.html, so Markdown cannot be rendered to HTML.");
@@ -181,6 +182,77 @@ export function renderMarkdownToHtml(markdown: string): string {
 	} catch (error) {
 		throw new CommandError(`Failed to render Markdown to HTML: ${errorMessage(error)}`);
 	}
+}
+
+function escapeHtml(text: string): string {
+	return text
+		.replaceAll("&", "&amp;")
+		.replaceAll("<", "&lt;")
+		.replaceAll(">", "&gt;")
+		.replaceAll('"', "&quot;")
+		.replaceAll("'", "&#39;");
+}
+
+function safeFence(content: string): string {
+	let longest = 0;
+	for (const match of content.matchAll(/`+/g)) longest = Math.max(longest, match[0].length);
+	return "`".repeat(Math.max(3, longest + 1));
+}
+
+/** Wrap `content` in a Markdown fenced code block with a fence longer than any backtick run inside. */
+export function fencedCodeBlock(content: string, language?: string): string {
+	const info =
+		(language ?? "")
+			.trim()
+			.split(/\s+/)[0]
+			?.replace(/[`\r\n]/g, "") ?? "";
+	const fence = safeFence(content);
+	const body = content.endsWith("\n") ? content : `${content}\n`;
+	return `${fence}${info}\n${body}${fence}`;
+}
+
+function linkDisplay(label: string, href: string): string {
+	const prefix = "link · ";
+	if (label.startsWith(prefix)) return label.slice(prefix.length).trim() || href;
+	return label.length > 0 && label !== "link" ? label : href;
+}
+
+function blockquoteMarkdown(content: string): string {
+	return content
+		.split("\n")
+		.map(line => `> ${line}`)
+		.join("\n");
+}
+
+/**
+ * Render a picked message or block as an HTML fragment for Teams. Prose is
+ * rendered as Markdown; code, commands, and tool output become fenced code
+ * blocks; quotes become blockquotes; link blocks become escaped anchors.
+ */
+export function renderPickedContentToHtml(content: string, label: string, source: CopyPickSource): string {
+	const block = source.block;
+	if (block?.href) {
+		const display = linkDisplay(label, block.href);
+		return renderMarkdownToHtml(`<a href="${escapeHtml(block.href)}">${escapeHtml(display)}</a>`);
+	}
+	if (block?.kind === "quote") return renderMarkdownToHtml(blockquoteMarkdown(content));
+	if (block) return renderMarkdownToHtml(fencedCodeBlock(content, block.language));
+
+	const role = transcriptEntryMessage(source.entry)?.role;
+	if (label === "turn content" || role === "toolResult") return renderMarkdownToHtml(fencedCodeBlock(content));
+	if (role === "bashExecution") return renderMarkdownToHtml(fencedCodeBlock(content, "bash"));
+	if (role === "pythonExecution") return renderMarkdownToHtml(fencedCodeBlock(content, "python"));
+	if (
+		role === "user" ||
+		role === "assistant" ||
+		role === "custom" ||
+		role === "hookMessage" ||
+		role === "compactionSummary" ||
+		role === "branchSummary"
+	) {
+		return renderMarkdownToHtml(content);
+	}
+	return renderMarkdownToHtml(fencedCodeBlock(content));
 }
 
 export function buildCfHtml(htmlFragment: string): string {
@@ -202,42 +274,6 @@ export function buildCfHtml(htmlFragment: string): string {
 	const header =
 		`Version:0.9\r\nStartHTML:${padOffset(headerBytes)}\r\nEndHTML:${padOffset(endHtml)}\r\nStartFragment:${padOffset(startFragment)}\r\nEndFragment:${padOffset(endFragment)}\r\n`;
 	return header + prefix + htmlFragment + suffix;
-}
-
-function isWSL(): boolean {
-	if (process.platform !== "linux") return false;
-	if (process.env.WSL_DISTRO_NAME || process.env.WSL_INTEROP) return true;
-	try {
-		return /microsoft|wsl/i.test(readFileSync("/proc/version", "utf8"));
-	} catch {
-		return false;
-	}
-}
-
-export function resolvePowerShell(): string | undefined {
-	const windows = process.platform === "win32";
-	if (!windows && !isWSL()) return undefined;
-	// Prefer whatever is on PATH, then fall back to the standard Windows install
-	// locations (on WSL they appear under /mnt/c).
-	for (const name of ["powershell.exe", "pwsh.exe"]) {
-		const found = Bun.which(name);
-		if (found) return found;
-	}
-	if (windows) {
-		const systemRoot = process.env.SystemRoot || process.env.WINDIR;
-		if (systemRoot) {
-			const candidate = `${systemRoot}\\System32\\WindowsPowerShell\\v1.0\\powershell.exe`;
-			if (existsSync(candidate)) return candidate;
-		}
-		return undefined;
-	}
-	for (const candidate of [
-		"/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe",
-		"/mnt/c/Program Files/PowerShell/7/pwsh.exe",
-	]) {
-		if (existsSync(candidate)) return candidate;
-	}
-	return undefined;
 }
 
 async function writeClipboardPayload(cfHtml: string, plainText: string): Promise<void> {
@@ -307,6 +343,63 @@ function formatBytes(bytes: number): string {
 	return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
+function asPickerKeybindings(value: unknown): PickerKeybindings | undefined {
+	if (!value || typeof value !== "object") return undefined;
+	const candidate = value as Partial<PickerKeybindings>;
+	if (
+		typeof candidate.keysFor !== "function" ||
+		typeof candidate.matches !== "function" ||
+		typeof candidate.matchesId !== "function"
+	) {
+		return undefined;
+	}
+	return candidate as PickerKeybindings;
+}
+
+type NotifyFn = (message: string, level: NotifyLevel) => void;
+
+function openPickedLink(
+	href: string,
+	label: string,
+	deps: CopyRenderedMdDependencies,
+	notify: NotifyFn,
+): void {
+	const open = deps.openTarget ?? openTarget;
+	try {
+		const pending = open(href);
+		if (pending && typeof (pending as PromiseLike<void>).then === "function") {
+			void Promise.resolve(pending).then(
+				() => notify(`Opening ${label}: ${href}`, "info"),
+				(error: unknown) => notify(`Failed to open ${label}: ${errorMessage(error)}`, "error"),
+			);
+		} else {
+			notify(`Opening ${label}: ${href}`, "info");
+		}
+	} catch (error) {
+		notify(`Failed to open ${label}: ${errorMessage(error)}`, "error");
+	}
+}
+
+/** Render, build CF_HTML, and write one picked message/block to the clipboard. */
+export async function copyPickResult(
+	pick: CopyRenderedMdPickResult,
+	deps: CopyRenderedMdDependencies = {},
+	notify: NotifyFn = () => {},
+): Promise<void> {
+	if (!pick.content.trim()) {
+		notify("Nothing to copy in that item.", "warning");
+		return;
+	}
+	const fragment = renderPickedContentToHtml(pick.content, pick.label, pick.source);
+	const cfHtml = buildCfHtml(fragment);
+	const writeClipboard = deps.writeClipboard ?? writeClipboardPayload;
+	await writeClipboard(cfHtml, pick.content);
+	notify(
+		`Copied ${pick.label} as rich HTML for Teams with plain Markdown fallback (${formatBytes(Buffer.byteLength(fragment, "utf8"))} HTML, ${formatBytes(Buffer.byteLength(pick.content, "utf8"))} Markdown).`,
+		"info",
+	);
+}
+
 export async function handleCopyRenderedMd(
 	args: string,
 	ctx: CopyRenderedMdContext,
@@ -319,7 +412,6 @@ export async function handleCopyRenderedMd(
 			// Command handlers must never throw.
 		}
 	};
-	const writeClipboard = deps.writeClipboard ?? writeClipboardPayload;
 
 	try {
 		const parsed = parseReplyOrdinal(args);
@@ -327,42 +419,53 @@ export async function handleCopyRenderedMd(
 			notify(parsed.message, "error");
 			return;
 		}
+		if (args.trim() === "" && ctx.mode === "tui") {
+			const entries = ctx.sessionManager.getBranch().filter(isTranscriptEntry);
+			if (entries.length === 0) {
+				notify(NO_MESSAGES_MESSAGE, "error");
+				return;
+			}
+			const result = await ctx.ui.custom<CopyRenderedMdPickResult | undefined>(
+				(ui, _theme, keybindings, done) =>
+					jsx(CopySelector, {
+						entries,
+						terminalRows: () => ui.size().rows,
+						title: PICKER_TITLE,
+						actionLabel: PICKER_ACTION_LABEL,
+						keybindings: asPickerKeybindings(keybindings),
+						onPick: (content: string, label: string, source: CopyPickSource) => done({ content, label, source }),
+						onOpen: (href: string, label: string) => {
+							done(undefined);
+							openPickedLink(href, label, deps, notify);
+						},
+						onCancel: () => done(undefined),
+					}),
+				{ overlay: true, fullscreen: true, mouse: "any" },
+			);
+			if (result === undefined) return;
+			await copyPickResult(result, deps, notify);
+			return;
+		}
+
 		const messages = collectSelectableMessages(ctx.sessionManager.getBranch());
 		if (messages.length === 0) {
 			notify(NO_MESSAGES_MESSAGE, "error");
 			return;
 		}
-
-		let selected: SelectedMessage;
-		if (args.trim() === "" && ctx.mode === "tui") {
-			const options = buildPickerOptions(messages);
-			const selectedLabel = await ctx.ui.select(PICKER_TITLE, options, {
-				initialIndex: messages.length - 1,
-				helpText: PICKER_HELP_TEXT,
-			});
-			if (selectedLabel === undefined) return;
-			const selectedIndex = options.findIndex(option => option.label === selectedLabel);
-			if (selectedIndex < 0) {
-				notify("Could not match the selected message; nothing was copied.", "error");
-				return;
-			}
-			selected = { ...messages[selectedIndex]!, ordinal: messages.length - selectedIndex, total: messages.length };
-		} else {
-			const selection = selectMessageFromList(messages, parsed.ordinal);
-			if (!selection.ok) {
-				notify(selection.message, "error");
-				return;
-			}
-			selected = selection;
+		const selection = selectMessageFromList(messages, parsed.ordinal);
+		if (!selection.ok) {
+			notify(selection.message, "error");
+			return;
 		}
 
-		const fragment = renderMarkdownToHtml(selected.text);
+		const fragment = renderMarkdownToHtml(selection.text);
 		const cfHtml = buildCfHtml(fragment);
-		await writeClipboard(cfHtml, selected.text);
+		const writeClipboard = deps.writeClipboard ?? writeClipboardPayload;
+		await writeClipboard(cfHtml, selection.text);
 
-		const roleLabel = selected.role === "assistant" ? "Assistant" : "User";
+		const roleLabel = selection.role === "assistant" ? "Assistant" : "User";
 		notify(
-			`Copied ${roleLabel} message #${selected.ordinal} of ${selected.total} as rich HTML for Teams with plain Markdown fallback (${formatBytes(Buffer.byteLength(fragment, "utf8"))} HTML, ${formatBytes(Buffer.byteLength(selected.text, "utf8"))} Markdown).`,
+			`Copied ${roleLabel} message #${selection.ordinal} of ${selection.total} as rich HTML for Teams with plain Markdown fallback (${formatBytes(Buffer.byteLength(fragment, "utf8"))} HTML, ${formatBytes(Buffer.byteLength(selection.text, "utf8"))} Markdown).`,
 			"info",
 		);
 	} catch (error) {

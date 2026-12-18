@@ -6,10 +6,12 @@
       "name": "@oainger-lg/omp-copy-rendered-md",
       "devDependencies": {
         "@oh-my-pi/pi-coding-agent": "19.8.2",
+        "@oh-my-pi/pi-tui": "19.8.2",
         "@types/bun": "^1.4.5",
       },
       "peerDependencies": {
         "@oh-my-pi/pi-coding-agent": "19.8.2",
+        "@oh-my-pi/pi-tui": "19.8.2",
       },
     },
   },

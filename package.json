@@ -1,6 +1,6 @@
 {
   "name": "@oainger-lg/omp-copy-rendered-md",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "private": true,
   "description": "Copy rendered Markdown messages as rich HTML for Microsoft Teams in Oh My Pi",
   "license": "MIT",
@@ -9,10 +9,12 @@
     "extensions": ["./src/index.ts"]
   },
   "peerDependencies": {
-    "@oh-my-pi/pi-coding-agent": "19.8.2"
+    "@oh-my-pi/pi-coding-agent": "19.8.2",
+    "@oh-my-pi/pi-tui": "19.8.2"
   },
   "devDependencies": {
     "@oh-my-pi/pi-coding-agent": "19.8.2",
+    "@oh-my-pi/pi-tui": "19.8.2",
     "@types/bun": "^1.4.5"
   },
   "scripts": {

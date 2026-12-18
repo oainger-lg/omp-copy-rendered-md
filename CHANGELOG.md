@@ -1,5 +1,15 @@
 # Changelog
 
+## [0.3.0] - 2026-12-18
+
+- Replace the simple TUI `ui.select` picker with a faithful port of Oh My Pi's built-in full-screen `/copy` `CopySelector`: turn timeline, outlined selection, side preview, block browser, earlier-turns loading, link opening, `Ctrl+O` expansion, and mouse support, rendered with the host's `omp.copy` look.
+- Enter and click now perform **Copy HTML**, converting the picked message or block to rendered HTML (CF_HTML) for Teams while keeping the picked text unchanged as the plain Markdown fallback.
+- Render whole prose messages as Markdown, code/commands/tool output as safe fenced code blocks, quotes as blockquotes, and link blocks as escaped anchors.
+- Open link blocks through a cross-platform opener (Windows/WSL PowerShell `Start-Process`, `cmd.exe` fallback, `open`/`xdg-open`) with non-throwing error notifications.
+- Add a lightweight vendored `TurnViews` that draws turns with pi-tui `<md>`/`<code>`/`<text>` nodes instead of pulling in Oh My Pi's full transcript renderer closure.
+- Add `@oh-my-pi/pi-tui` 19.8.2 as a peer/dev dependency and enable TSX compilation for the vendored picker.
+- Keep non-TUI and explicit `[N]` behavior deterministic and unchanged.
+
 ## [0.2.0] - 2026-12-18
 
 - Add an interactive TUI message picker for `/copy-rendered-md` without arguments: chronological user and assistant messages, newest selected by default, role-labeled single-line previews with newest-first ordinals, Enter to copy, and Esc to cancel silently.
