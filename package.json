@@ -1,0 +1,22 @@
+{
+  "name": "@oainger-lg/omp-copy-rendered-md",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Copy rendered Markdown replies as rich HTML for Microsoft Teams in Oh My Pi",
+  "license": "MIT",
+  "type": "module",
+  "omp": {
+    "extensions": ["./src/index.ts"]
+  },
+  "peerDependencies": {
+    "@oh-my-pi/pi-coding-agent": "19.8.2"
+  },
+  "devDependencies": {
+    "@oh-my-pi/pi-coding-agent": "19.8.2",
+    "@types/bun": "^1.4.5"
+  },
+  "scripts": {
+    "test": "bun test",
+    "check": "bunx tsc --noEmit"
+  }
+}
