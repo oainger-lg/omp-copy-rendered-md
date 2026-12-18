@@ -1,22 +1,65 @@
-// Slash command `/copy-rendered-md [N]`: copy an assistant reply to the Windows
-// clipboard as rich HTML (for Microsoft Teams) with the original Markdown as
-// the plain-text fallback. WSL2 and native Windows are supported through
-// Windows PowerShell; omp's extension API only offers plain-text clipboard
-// writes, and native Linux/macOS rich clipboard tools are not reliable here.
+// Slash command `/copy-rendered-md [N]`: copy a user or assistant message to
+// the Windows clipboard as rich HTML (for Microsoft Teams) with the original
+// Markdown as the plain-text fallback. With no argument in the TUI, show an
+// interactive picker of text-bearing messages. WSL2 and native Windows are
+// supported through Windows PowerShell; omp's extension API only offers
+// plain-text clipboard writes, and native Linux/macOS rich clipboard tools are
+// not reliable here.
 
 import { existsSync, readFileSync } from "node:fs";
 import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent";
 
 type NotifyLevel = "info" | "warning" | "error";
+export type CopyRenderedMdMode = "tui" | "rpc" | "json" | "print";
+
+export interface CopyRenderedMdPickerOption {
+	label: string;
+	description?: string;
+}
+
+export interface CopyRenderedMdDialogOptions {
+	initialIndex?: number;
+	helpText?: string;
+	outline?: boolean;
+}
 
 export interface CopyRenderedMdContext {
+	mode: CopyRenderedMdMode;
 	sessionManager: { getBranch(): readonly unknown[] };
-	ui: { notify(message: string, level?: NotifyLevel): void };
+	ui: {
+		notify(message: string, level?: NotifyLevel): void;
+		select(
+			title: string,
+			options: (string | CopyRenderedMdPickerOption)[],
+			dialogOptions?: CopyRenderedMdDialogOptions,
+		): Promise<string | undefined>;
+	};
+}
+
+export interface CopyRenderedMdDependencies {
+	writeClipboard?: (cfHtml: string, plainText: string) => Promise<void>;
+}
+
+export type SelectableMessageRole = "user" | "assistant";
+
+export interface SelectableMessage {
+	role: SelectableMessageRole;
+	text: string;
+}
+
+export interface SelectedMessage extends SelectableMessage {
+	ordinal: number;
+	total: number;
 }
 
 class CommandError extends Error {}
 
-const USAGE = "Usage: /copy-rendered-md [N] where N is a positive integer (1 = latest assistant reply).";
+const USAGE =
+	"Usage: /copy-rendered-md [N] where N is a positive integer (1 = latest message with text); omit N in TUI mode to pick interactively.";
+const NO_MESSAGES_MESSAGE = "No messages with text found in this session.";
+export const PICKER_TITLE = "Copy rendered Markdown — select a message";
+const PICKER_HELP_TEXT = "↑/↓ select · Enter copy · Esc cancel";
+const PICKER_PREVIEW_LENGTH = 80;
 const POWERSHELL_TIMEOUT_MS = 15_000;
 
 const CLIPBOARD_PS_SCRIPT = `$ErrorActionPreference = 'Stop'
@@ -56,7 +99,7 @@ export function parseReplyOrdinal(args: string): { ok: true; ordinal: number } |
 	return { ok: true, ordinal };
 }
 
-export function extractAssistantReply(message: unknown): string {
+export function extractMessageText(message: unknown): string {
 	if (!message || typeof message !== "object" || !("content" in message)) return "";
 	const content = message.content;
 	if (typeof content === "string") return content.trim();
@@ -71,35 +114,62 @@ export function extractAssistantReply(message: unknown): string {
 	return parts.join("\n\n").trim();
 }
 
-export function collectAssistantReplies(entries: readonly unknown[]): string[] {
-	const replies: string[] = [];
+export function collectSelectableMessages(entries: readonly unknown[]): SelectableMessage[] {
+	const messages: SelectableMessage[] = [];
 	for (const entry of entries) {
 		if (!entry || typeof entry !== "object") continue;
 		if (!("type" in entry) || entry.type !== "message") continue;
 		if (!("message" in entry) || !entry.message || typeof entry.message !== "object") continue;
 		const message = entry.message;
-		if (!("role" in message) || message.role !== "assistant") continue;
-		const text = extractAssistantReply(message);
-		if (text) replies.push(text);
+		if (!("role" in message) || (message.role !== "user" && message.role !== "assistant")) continue;
+		const text = extractMessageText(message);
+		if (text) messages.push({ role: message.role, text });
 	}
-	return replies;
+	return messages;
 }
 
-export function selectAssistantReply(
-	entries: readonly unknown[],
+function selectMessageFromList(
+	messages: readonly SelectableMessage[],
 	ordinal: number,
-): { ok: true; text: string; ordinal: number; total: number } | { ok: false; message: string } {
-	const replies = collectAssistantReplies(entries);
-	if (replies.length === 0) {
-		return { ok: false, message: "No assistant replies with text found in this session." };
+): { ok: true; role: SelectableMessageRole; text: string; ordinal: number; total: number } | { ok: false; message: string } {
+	if (messages.length === 0) {
+		return { ok: false, message: NO_MESSAGES_MESSAGE };
 	}
-	if (ordinal > replies.length) {
+	if (!Number.isSafeInteger(ordinal) || ordinal < 1) {
+		return { ok: false, message: `Invalid message number ${ordinal}: expected a positive integer.` };
+	}
+	if (ordinal > messages.length) {
 		return {
 			ok: false,
-			message: `Cannot copy assistant reply #${ordinal}: this session has only ${replies.length} assistant ${replies.length === 1 ? "reply" : "replies"} with text.`,
+			message: `Cannot copy message #${ordinal}: this session has only ${messages.length} ${messages.length === 1 ? "message" : "messages"} with text.`,
 		};
 	}
-	return { ok: true, text: replies[replies.length - ordinal], ordinal, total: replies.length };
+	const message = messages[messages.length - ordinal]!;
+	return { ok: true, role: message.role, text: message.text, ordinal, total: messages.length };
+}
+
+export function selectMessage(
+	entries: readonly unknown[],
+	ordinal: number,
+): { ok: true; role: SelectableMessageRole; text: string; ordinal: number; total: number } | { ok: false; message: string } {
+	return selectMessageFromList(collectSelectableMessages(entries), ordinal);
+}
+
+export function previewMessageText(text: string, maxLength = PICKER_PREVIEW_LENGTH): string {
+	const collapsed = text.replace(/\s+/g, " ").trim();
+	const chars = Array.from(collapsed);
+	const limit = Math.max(1, maxLength);
+	if (chars.length <= limit) return collapsed;
+	return `${chars.slice(0, limit - 1).join("").trimEnd()}…`;
+}
+
+export function buildPickerOptions(messages: readonly SelectableMessage[]): CopyRenderedMdPickerOption[] {
+	const total = messages.length;
+	return messages.map((message, index) => {
+		const ordinal = total - index;
+		const roleLabel = message.role === "assistant" ? "Assistant" : "User";
+		return { label: `#${ordinal} ${roleLabel} · ${previewMessageText(message.text)}` };
+	});
 }
 
 export function renderMarkdownToHtml(markdown: string): string {
@@ -237,7 +307,11 @@ function formatBytes(bytes: number): string {
 	return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
-export async function handleCopyRenderedMd(args: string, ctx: CopyRenderedMdContext): Promise<void> {
+export async function handleCopyRenderedMd(
+	args: string,
+	ctx: CopyRenderedMdContext,
+	deps: CopyRenderedMdDependencies = {},
+): Promise<void> {
 	const notify = (message: string, level: NotifyLevel) => {
 		try {
 			ctx.ui.notify(message, level);
@@ -245,6 +319,7 @@ export async function handleCopyRenderedMd(args: string, ctx: CopyRenderedMdCont
 			// Command handlers must never throw.
 		}
 	};
+	const writeClipboard = deps.writeClipboard ?? writeClipboardPayload;
 
 	try {
 		const parsed = parseReplyOrdinal(args);
@@ -252,23 +327,42 @@ export async function handleCopyRenderedMd(args: string, ctx: CopyRenderedMdCont
 			notify(parsed.message, "error");
 			return;
 		}
-		const selection = selectAssistantReply(ctx.sessionManager.getBranch(), parsed.ordinal);
-		if (!selection.ok) {
-			notify(selection.message, "error");
+		const messages = collectSelectableMessages(ctx.sessionManager.getBranch());
+		if (messages.length === 0) {
+			notify(NO_MESSAGES_MESSAGE, "error");
 			return;
 		}
-		const fragment = renderMarkdownToHtml(selection.text);
-		const cfHtml = buildCfHtml(fragment);
-		await writeClipboardPayload(cfHtml, selection.text);
 
-		const which =
-			selection.total === 1
-				? "the latest assistant reply"
-				: selection.ordinal === 1
-					? `assistant reply #1 of ${selection.total} (most recent)`
-					: `assistant reply #${selection.ordinal} of ${selection.total}`;
+		let selected: SelectedMessage;
+		if (args.trim() === "" && ctx.mode === "tui") {
+			const options = buildPickerOptions(messages);
+			const selectedLabel = await ctx.ui.select(PICKER_TITLE, options, {
+				initialIndex: messages.length - 1,
+				helpText: PICKER_HELP_TEXT,
+			});
+			if (selectedLabel === undefined) return;
+			const selectedIndex = options.findIndex(option => option.label === selectedLabel);
+			if (selectedIndex < 0) {
+				notify("Could not match the selected message; nothing was copied.", "error");
+				return;
+			}
+			selected = { ...messages[selectedIndex]!, ordinal: messages.length - selectedIndex, total: messages.length };
+		} else {
+			const selection = selectMessageFromList(messages, parsed.ordinal);
+			if (!selection.ok) {
+				notify(selection.message, "error");
+				return;
+			}
+			selected = selection;
+		}
+
+		const fragment = renderMarkdownToHtml(selected.text);
+		const cfHtml = buildCfHtml(fragment);
+		await writeClipboard(cfHtml, selected.text);
+
+		const roleLabel = selected.role === "assistant" ? "Assistant" : "User";
 		notify(
-			`Copied ${which} as rich HTML for Teams with plain Markdown fallback (${formatBytes(Buffer.byteLength(fragment, "utf8"))} HTML, ${formatBytes(Buffer.byteLength(selection.text, "utf8"))} Markdown).`,
+			`Copied ${roleLabel} message #${selected.ordinal} of ${selected.total} as rich HTML for Teams with plain Markdown fallback (${formatBytes(Buffer.byteLength(fragment, "utf8"))} HTML, ${formatBytes(Buffer.byteLength(selected.text, "utf8"))} Markdown).`,
 			"info",
 		);
 	} catch (error) {
@@ -280,7 +374,8 @@ export async function handleCopyRenderedMd(args: string, ctx: CopyRenderedMdCont
 
 export default function copyRenderedMdExtension(pi: ExtensionAPI): void {
 	pi.registerCommand("copy-rendered-md", {
-		description: "Copy an assistant reply as rich HTML for Microsoft Teams with plain Markdown fallback (optional N: 1 = latest).",
+		description:
+			"Copy a message as rich HTML for Microsoft Teams with plain Markdown fallback (omit N to pick in TUI; N: 1 = latest).",
 		handler: handleCopyRenderedMd,
 	});
 }

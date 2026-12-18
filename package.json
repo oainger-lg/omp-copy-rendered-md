@@ -1,8 +1,8 @@
 {
   "name": "@oainger-lg/omp-copy-rendered-md",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
-  "description": "Copy rendered Markdown replies as rich HTML for Microsoft Teams in Oh My Pi",
+  "description": "Copy rendered Markdown messages as rich HTML for Microsoft Teams in Oh My Pi",
   "license": "MIT",
   "type": "module",
   "omp": {
